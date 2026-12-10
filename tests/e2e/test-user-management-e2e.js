@@ -10,6 +10,7 @@
  *   # config.json for the on-server (in $CFGDIR): port 13582, userManagement {enabled: true,
  *   #   dbPath "users.db", adminEmails ["admin@e2e.test"], publicBaseUrl "http://localhost:13582",
  *   #   mail {provider "fake", fromEmail "noreply@e2e.test"}, channelProposals {enabled: true}, notifications {enabled: true},
+ *   #   repeaterClaimApproval "claimers",
  *   #   observerLogins {enabled: true, hookSecret "e2e-hook-secret-0123", encryptionKey "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
  *   #   broker {host "mqtt.e2e.test"}}}
  *   corescope-server -port 13581 -db "$TMP/off.db" -public public &
@@ -264,6 +265,17 @@ async function until(fn, label) {
     await link.click();
     await admin.waitForSelector('#auditBody tr[data-action="user.login.failed"]');
     assert((await admin.evaluate(() => location.hash)).indexOf('tab=audit') !== -1, 'not on the audit tab');
+  });
+
+  await step('admin overview: Send test mail mails the admin and shows the result', async () => {
+    await admin.goto(BASE + '/#/admin');
+    await admin.click('#aoMailTest');
+    await admin.waitForSelector('#aoMailTestResult:has-text("Test mail sent")');
+    const r = await admin.request.get(BASE + '/__e2e/last-mail');
+    assert(r.ok(), 'last-mail HTTP ' + r.status());
+    const m = await r.json();
+    assert(m.to === 'admin@e2e.test', 'test mail went to ' + m.to);
+    assert(/Test mail/.test(m.subject), 'subject ' + m.subject);
   });
 
   await step('the old #/admin/users link lands on the Users tab with its filter', async () => {
@@ -695,6 +707,17 @@ async function until(fn, label) {
     assert((await userA.textContent(riSel + ' [data-ri-unclaim]')).trim() === 'Unclaim', 'button text');
   });
 
+  await step('repeater info: My account, My repeaters lists the claim with its status; axe on the section', async () => {
+    await userA.goto(BASE + '/#/account?section=repeaters');
+    const row = '#myRepList li[data-pubkey="' + rpk + '"]';
+    await userA.waitForSelector(row);
+    const t = (await userA.innerText(row)).replace(/\s+/g, ' ');
+    assert(t.indexOf('status maintenance') !== -1, 'status missing: ' + t);
+    assert((await userA.getAttribute(row + ' a', 'href')) === '#/nodes/' + rpk, 'no node link');
+    assert((await userA.locator(row + ' [data-unclaim]').count()) === 1, 'no Unclaim button');
+    await axeClean(userA, '#myRepList');
+  });
+
   await step('repeater info: user B sees Claim but no Edit, and a direct PUT is 403', async () => {
     await registerAndActivate(userB, 'ri-b@e2e.test', 'Repeater B');
     await openRepeater(userB);
@@ -703,6 +726,32 @@ async function until(fn, label) {
     const status = await userB.evaluate((pk) => window.CSAuth.request('PUT', '/api/repeaters/' + pk + '/info',
       { heightM: 1, gainDbi: 0, status: 'active', power: '', notes: 'b' }).then((r) => r.status), rpk);
     assert(status === 403, 'PUT by non-maintainer returned ' + status);
+  });
+
+  await step('repeater info: Unclaim on My repeaters asks first, then empties the list', async () => {
+    await userA.goto(BASE + '/#/account?section=repeaters');
+    const btn = '#myRepList [data-unclaim="' + rpk + '"]';
+    await userA.waitForSelector(btn);
+    // Record claim DELETEs instead of waiting a fixed time: the dismissed
+    // confirm must send none, and the claim must still be listed.
+    const deletes = [];
+    const onReq = (req) => { if (req.method() === 'DELETE' && req.url().indexOf('/api/repeaters/' + rpk + '/claim') !== -1) deletes.push(req.url()); };
+    userA.on('request', onReq);
+    userA.once('dialog', (d) => d.dismiss());
+    await userA.click(btn);
+    const listed = await userA.evaluate(() => window.CSAuth.request('GET', '/api/account/repeaters')
+      .then((r) => (r.data && r.data.repeaters || []).map((x) => x.pubkey)));
+    userA.off('request', onReq);
+    assert(deletes.length === 0, 'dismissing the confirm sent ' + deletes.join(', '));
+    assert(listed.indexOf(rpk) !== -1, 'dismissing the confirm still unclaimed');
+    assert((await userA.locator(btn).count()) === 1, 'Unclaim button gone after dismissing');
+    userA.once('dialog', (d) => d.accept());
+    await userA.click(btn);
+    await userA.waitForSelector('#myRepEmpty');
+    assert((await userA.textContent('#myRepMsg')).indexOf('Repeater unclaimed.') !== -1, 'no confirmation message');
+    // Claim again for the steps below.
+    const status = await userA.evaluate((pk) => window.CSAuth.request('POST', '/api/repeaters/' + pk + '/claim').then((r) => r.status), rpk);
+    assert(status === 200, 're-claim returned ' + status);
   });
 
   await step('repeater info: the section deep link scrolls the section into view', async () => {
@@ -742,8 +791,55 @@ async function until(fn, label) {
     await userA.click(row);
     const pane = '#node-repeater-info-pane';
     await userA.waitForSelector(pane + ':not([hidden]) .repeater-info-list');
-    const t = (await userA.innerText(pane)).replace(/s+/g, ' ');
+    const t = (await userA.innerText(pane)).replace(/\s+/g, ' ');
     assert(t.indexOf('25 m') !== -1, 'pane height missing: ' + t);
+  });
+
+  // Claim requests (repeaterClaimApproval "claimers"): A is the claimer here.
+  await step('claim requests: B asks to maintain the claimed repeater and sees it pending', async () => {
+    await openRepeater(userB);
+    await userB.waitForSelector(riSel + ' [data-ri-claim]');
+    assert((await userB.textContent(riSel + ' [data-ri-claim]')).trim() === 'Request to maintain', 'button text');
+    await userB.click(riSel + ' [data-ri-claim]');
+    assert((await riText(userB)).indexOf('for approval') !== -1, 'confirm does not mention approval: ' + await riText(userB));
+    await userB.click(riSel + ' [data-ri-confirm]');
+    await userB.waitForSelector(riSel + ' [data-ri-pending]');
+    assert((await userB.textContent(riSel + ' [data-ri-unclaim]')).trim() === 'Withdraw request', 'no Withdraw button');
+    assert((await userB.locator(riSel + ' [data-ri-edit]').count()) === 0, 'Edit shown to a pending requester');
+    assert((await riText(userB)).indexOf('Repeater B') === -1, 'pending requester listed as a maintainer');
+  });
+
+  await step('claim requests: B\'s My repeaters lists the pending request with Withdraw', async () => {
+    await userB.goto(BASE + '/#/account?section=repeaters');
+    const row = '#myRepList li[data-requested][data-pubkey="' + rpk + '"]';
+    await userB.waitForSelector(row);
+    assert((await userB.locator(row + ' [data-withdraw="' + rpk + '"]').count()) === 1, 'no Withdraw button');
+    await axeClean(userB, '#myRepList');
+  });
+
+  await step('claim requests: A approves on the node page; B can then edit', async () => {
+    await openRepeater(userA);
+    await userA.waitForSelector(riSel + ' [data-ri-approve]');
+    await axeClean(userA, riSel);
+    await userA.click(riSel + ' [data-ri-approve]');
+    await until(async () => (await riText(userA)).indexOf('Request approved.') !== -1, 'approve message');
+    assert((await riText(userA)).indexOf('Repeater B') !== -1, 'B not listed as a maintainer');
+    assert((await userA.locator(riSel + ' [data-ri-approve]').count()) === 0, 'request still listed');
+    await openRepeater(userB);
+    await userB.waitForSelector(riSel + ' [data-ri-edit]');
+    assert((await userB.textContent(riSel + ' [data-ri-unclaim]')).trim() === 'Unclaim', 'B is not a claimer');
+  });
+
+  await step('claim requests: A declines on My repeaters; B cannot ask again for 7 days', async () => {
+    const st = (pg, m) => pg.evaluate(([pk, method]) => window.CSAuth.request(method, '/api/repeaters/' + pk + '/claim').then((r) => r.status), [rpk, m]);
+    assert(await st(userB, 'DELETE') === 200, 'B unclaim');
+    assert(await st(userB, 'POST') === 202, 'B request');
+    await userA.goto(BASE + '/#/account?section=repeaters');
+    const decline = '#myRepList [data-review="decline"][data-pubkey="' + rpk + '"]';
+    await userA.waitForSelector(decline);
+    await userA.click(decline);
+    await until(async () => (await userA.textContent('#myRepMsg')).indexOf('Request declined.') !== -1, 'decline message');
+    assert(await st(userB, 'POST') === 409, 'B asked again right after a decline');
   });
 
   await step('repeater info: feature off, no repeater info section on the node page', async () => {

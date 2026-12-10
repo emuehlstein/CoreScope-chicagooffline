@@ -60,6 +60,7 @@ function makeSandbox(stored) {
   // (PR #2386 CI catch: map.js calls MC_isDarkTheme() during page render.)
   ctx.window.MC_isDarkTheme = () => false;
   ctx.window.MC_resolveTile = () => ({ type: 'light', id: null, url: 'https://tiles.example/{z}/{x}/{y}.png', attribution: 'test', maxZoom: 19, refUrl: null, invertFilter: null });
+  ctx.window.MC_attachAutoTiles = () => ({ group: {}, sync() {}, destroy() {} });
   for (const k of Object.keys(ctx.window)) ctx[k] = ctx.window[k];
   vm.runInContext(fs.readFileSync('public/map.js', 'utf8'), ctx);
   for (const k of Object.keys(ctx.window)) ctx[k] = ctx.window[k];
@@ -81,6 +82,20 @@ const COMPANION = { public_key: 'ff', role: 'companion' };
 console.log('\n=== map.js: region-scope filter (#1862) ===');
 {
   const m = makeSandbox().window.__meshcoreMapInternals;
+
+  for (const [label, coordinates, placed] of [
+    ['numeric positions including single-zero axes', [[51.48, 0], [0, -78.5], [51.48, 0.01], [-90, 180], [90, -180]], true],
+    ['absent or unsupported coordinate values', [[0, 0], [null, null], [null, 5], [4, undefined],
+      ['', 5], [4, ' '], ['0', 5], [true, 5], [4, []], [NaN, 5], [4, Infinity], [90.01, 5], [4, -180.01]], false],
+  ]) {
+    test('marker eligibility handles ' + label, () => {
+      for (const [lat, lon] of coordinates) {
+        const node = { ...DECLARED_ONLY, lat, lon, foreign: true };
+        const filters = { repeater: true, byteSize: 'all', scopeState: 'all', statusFilter: 'all', foreignOnly: true };
+        assert.strictEqual(m.nodePassesMapFilters(node, filters, {}), placed, String(lat) + ', ' + String(lon));
+      }
+    });
+  }
 
   test('exposes the region filter hooks', () => {
     assert.ok(m, '__meshcoreMapInternals not exposed');
@@ -369,6 +384,7 @@ async function makePage(opts) {
   // depends on them (index.html load order).
   ctx.window.MC_isDarkTheme = () => false;
   ctx.window.MC_resolveTile = () => ({ type: 'light', id: null, url: 'https://tiles.example/{z}/{x}/{y}.png', attribution: 'test', maxZoom: 19, refUrl: null, invertFilter: null });
+  ctx.window.MC_attachAutoTiles = () => ({ group: {}, sync() {}, destroy() {} });
   for (const k of Object.keys(ctx.window)) ctx[k] = ctx.window[k];
   vm.runInContext(fs.readFileSync('public/map.js', 'utf8'), ctx);
   for (const k of Object.keys(ctx.window)) ctx[k] = ctx.window[k];

@@ -45,6 +45,8 @@
 
     var map = L.map(containerId, { zoomControl: true, attributionControl: false })
       .setView([node.lat, node.lon], 11);
+    // The tile credit, before the tiles so the control sees them (#2441).
+    if (typeof window.MC_addAttribution === 'function') window.MC_addAttribution(map);
     if (typeof window._applyTilesToNodeMap === 'function') {
       window._applyTilesToNodeMap(map);
     } else {
@@ -88,7 +90,7 @@
       get bounds() { return bounds; },
       destroy: function () {
         try { if (window.__mcNodeTileSyncUnregister) window.__mcNodeTileSyncUnregister(map); } catch (e) {}
-        try { map.remove(); } catch (e) {}
+        window.MC_safeRemoveMap(map);
       }
     };
   }

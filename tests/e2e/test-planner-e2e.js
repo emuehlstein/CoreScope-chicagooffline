@@ -7,6 +7,7 @@
  *   GET /api/planner/profile   → canned legs (flat, 900 m ridge)
  *   GET /api/planner/relay     → job protocol: 202 then 200
  *   GET /api/planner/coverage  → job protocol: 202 then 200, or an error
+ *   GET /api/planner/viewshed  → job protocol: 202 then 200 (small canned grid)
  * Negative case: without the config stub the page shows its disabled state.
  *
  * Usage: BASE_URL=http://localhost:13581 node test-planner-e2e.js
@@ -29,6 +30,12 @@ async function step(name, fn) {
   catch (e) { failed++; console.error('  ✗ ' + name + ': ' + e.message); }
 }
 function assert(c, m) { if (!c) throw new Error(m || 'assertion failed'); }
+
+async function checkSiteCoordinates(page, card, expected) {
+  assert(await card.getByText(expected, { exact: true }).isVisible(), 'Missing site coordinates: ' + expected);
+  await card.getByRole('button', { name: /copy coordinates/i }).click();
+  await page.waitForFunction(async (pair) => (await navigator.clipboard.readText()) === pair, expected);
+}
 
 // A valley between two 100 m ends is comfortably clear; a 900 m ridge blocks.
 function flat() { return Array.from({ length: 100 }, (_, i) => (i === 0 || i === 99 ? 100 : 0)); }
@@ -57,7 +64,8 @@ async function stubJob(page, pattern, seq) {
     rec.urls.push(route.request().url());
     const e = seq[i];
     if (e.gate) await e.gate;
-    await route.fulfill(e.fulfill);
+    // fulfill may be a function of the request URL, for answers that echo it.
+    await route.fulfill(typeof e.fulfill === 'function' ? e.fulfill(route.request().url()) : e.fulfill);
   });
   return rec;
 }
@@ -98,7 +106,7 @@ function relayBody() {
       opt('existing', 'Hilltop Relay', 37.75, -122.15, good(22), good(18)),
     ],
     open: [
-      opt('open', '', 37.78, -122.18, good(21), good(19)),
+      opt('open', '', 37.781236, -122.180006, good(21), good(19)),
       opt('open', '', 37.76, -122.12, good(23), good(17)),
     ],
     params: {}, warnings: ['terrain missing for 1 of 4 tiles (read as sea level)'],
@@ -122,7 +130,7 @@ function areaBody() {
     edges: [{ a: 0, b: 1, class: 'solid', distance_km: 10, clearance_pct: 90 }, { a: 6, b: 7, class: 'marginal', distance_km: 9, clearance_pct: 50 },
       { a: 1, b: 2, class: 'marginal', distance_km: 8, clearance_pct: 40 }, { a: 2, b: 3, class: 'marginal', distance_km: 8, clearance_pct: 30 }],
     sites: [{
-      step: 1, lat: 30.3, lon: -97.9, elev_m: 250, antenna_m: 10, reason: 'joins',
+      step: 1, lat: 30.302346, lon: -97.900006, elev_m: 250, antenna_m: 10, reason: 'joins',
       gain: { components_joined: 1, cut_vertices_removed: 0, repeaters_reached: 2 },
       after: sum(1, 8, 0, 1),
       links: [
@@ -135,6 +143,26 @@ function areaBody() {
   };
 }
 
+// 4x4 grid, row 0 north; byte = users | repeaters << 4. params.site echoes
+// the requested site rounded to 0.001°, as the server does.
+function viewshedBody(url) {
+  const req = url ? new URL(url).searchParams.get('site') : null;
+  const [lat, lon] = req ? req.split(',').map((v) => Math.round(Number(v) * 1000) / 1000) : [30.3, -97.9];
+  const rows = 4, cols = 4;
+  const b = Buffer.alloc(rows * cols);
+  for (let i = 0; i < b.length; i++) b[i] = ((i % 5) + 1) | (((i % 4) + 1) << 4);
+  return {
+    source: 'e2e-stub',
+    params: { site: { lat, lon }, antenna_m: 10, rx_antenna_m: 5, range_km: 30, frequency_mhz: 910.525, k_factor: 1.3333, user_reach: { d50_km: 2.7, slope: 0.3 } },
+    bbox: [30.2, -98.0, 30.4, -97.8], rows, cols, cell_km: 5, cells: b.toString('base64'),
+    links: [
+      { pubkey: 'aa'.repeat(32), name: 'Cov Alpha', lat: 30.25, lon: -97.95, link: { distance_km: 7, clearance_pct: 90, verdict: 'clear', worst_km: 3, obstruction_m: 0 } },
+      { pubkey: 'bb'.repeat(32), name: 'Cov Bravo', lat: 30.35, lon: -97.85, link: { distance_km: 9, clearance_pct: -20, verdict: 'blocked', worst_km: 4, obstruction_m: 80 } },
+    ],
+    warnings: [], truncated: false,
+  };
+}
+
 const job202 = (gate) => ({ gate, fulfill: json(202, { state: 'loading_terrain', progress: 0.4, retry_after_s: 1 }) });
 
 (async () => {
@@ -144,6 +172,7 @@ const job202 = (gate) => ({ gate, fulfill: json(202, { state: 'loading_terrain',
     args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage'],
   });
   const ctx = await browser.newContext({ viewport: { width: 1400, height: 900 } });
+  await ctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(BASE).origin });
   const errors = [];
   const dialogs = [];
 
@@ -271,6 +300,14 @@ const job202 = (gate) => ({ gate, fulfill: json(202, { state: 'loading_terrain',
       assert(await page.locator('.mc-pl-cand').count() === 4, 'candidate markers');
     });
 
+    await step('relay: each new site shows and copies its coordinates without selecting a route', async () => {
+      const openSites = page.getByRole('region', { name: 'New sites' }).getByRole('listitem');
+      await checkSiteCoordinates(page, openSites.nth(0), '37.78124, -122.18001');
+      await checkSiteCoordinates(page, openSites.nth(1), '37.76000, -122.12000');
+      assert(await page.getByRole('region', { name: 'Existing nodes' }).getByRole('button', { name: /copy coordinates/i }).count() === 0, 'copy action on existing nodes');
+      assert(!/[?&]sel=/.test(await page.evaluate(() => location.hash)), 'copy selected a route');
+    });
+
     await step('relay: selecting an option draws the route, opens two profiles, writes sel= to the URL', async () => {
       await page.locator('[data-opt="o1"]').click();
       await page.waitForSelector('.mc-los-panel .mc-pl-prof');
@@ -314,6 +351,10 @@ const job202 = (gate) => ({ gate, fulfill: json(202, { state: 'loading_terrain',
       assert((await page.locator('.mc-pa-site span').textContent()).trim() === '1', 'site marker number');
     });
 
+    await step('area: the suggested site shows and copies its coordinates', async () => {
+      await checkSiteCoordinates(page, page.locator('.mc-pa-card'), '30.30235, -97.90001');
+    });
+
     await step('area: marginal links hidden by default, shown after toggling, marginal=1 in the hash', async () => {
       const edges = () => page.locator('path.mc-pa-edge:not(.mc-pa-edge-marginal)').count();
       const marg = () => page.locator('path.mc-pa-edge-marginal').count();
@@ -339,6 +380,84 @@ const job202 = (gate) => ({ gate, fulfill: json(202, { state: 'loading_terrain',
       const links = await page.locator('.mc-pa-links').textContent();
       assert(links.includes(XSS), 'links text: ' + links);
       assert(await page.locator('img[src="x"]').count() === 0, 'injected <img> found');
+    });
+    await page.close();
+  }
+
+  // ── Coverage ──
+  {
+    const page = await newPage(true);
+    const vs = await stubJob(page, '**/api/planner/viewshed*', [job202(), { fulfill: (url) => json(200, viewshedBody(url)) }]);
+    await openPlanner(page, '?mode=coverage');
+    const overlays = () => page.locator('img.leaflet-image-layer').count();
+
+    await step('coverage: map click requests a viewshed, overlay and legend appear', async () => {
+      assert(await overlays() === 0, 'overlay before click');
+      const box = await page.locator('.leaflet-container').boundingBox();
+      assert(await page.locator('[data-act="run"]').isDisabled(), 'Compute button enabled without a site');
+      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      await page.waitForSelector('path.mc-pl-cov-site');
+      await page.waitForTimeout(300);
+      assert(vs.count === 0, 'a map click fetched: ' + vs.count);
+      assert(await overlays() === 0, 'overlay before Compute');
+      await page.locator('[data-act="run"]').click();
+      await page.waitForSelector('img.leaflet-image-layer');
+      assert(vs.count === 2, 'viewshed requests (202 + 200): ' + vs.count);
+      assert(await page.locator('.mc-pl-cov-legend li').count() === 4, 'users legend rows');
+      assert(/[?&]site=/.test(await page.evaluate(() => location.hash)), 'site in hash');
+    });
+
+    await step('coverage: Repeaters layer lists links, no new viewshed request', async () => {
+      const before = vs.count;
+      assert(await page.locator('.mc-pl-cov-links').count() === 0, 'links list shown on Users layer');
+      assert(await page.locator('path.mc-pl-cov-link').count() === 0, 'map links drawn on Users layer');
+      await page.locator('[data-f="layer"][value="repeaters"]').check();
+      await page.waitForSelector('.mc-pl-cov-links li');
+      assert(await page.locator('.mc-pl-cov-links li').count() === 2, 'link rows');
+      assert(await page.locator('path.mc-pl-cov-link').count() === 2, 'map link lines');
+      await page.waitForTimeout(300);
+      assert(vs.count === before, 'layer switch refetched: ' + (vs.count - before));
+      assert(/[?&]layer=repeaters(&|$)/.test(await page.evaluate(() => location.hash)), 'layer in hash');
+      assert(await overlays() === 1, 'overlay kept');
+    });
+
+    await step('coverage: changing a parameter does not fetch, marks outdated; Compute refreshes', async () => {
+      const before = vs.count;
+      await page.locator('[data-f="h"]').fill('15');
+      await page.locator('[data-f="h"]').dispatchEvent('change');
+      await page.waitForSelector('[data-f="outdated"] .mc-pa-note');
+      await page.waitForTimeout(300);
+      assert(vs.count === before, 'parameter change refetched: ' + (vs.count - before));
+      assert(await overlays() === 1, 'overlay kept while outdated');
+      assert(await page.locator('path.mc-pl-cov-link').count() === 0, 'link lines shown while outdated');
+      assert(/[?&]h=15(&|$)/.test(await page.evaluate(() => location.hash)), 'h in hash');
+      await page.locator('[data-act="run"]').click();
+      await page.waitForFunction(() => !document.querySelector('[data-f="outdated"] .mc-pa-note'));
+      assert(vs.count === before + 1, 'Compute requests: ' + (vs.count - before));
+      assert(/[&?]h=15(&|$)/.test(vs.urls[vs.urls.length - 1]), 'latest h in request: ' + vs.urls[vs.urls.length - 1]);
+      await page.waitForSelector('path.mc-pl-cov-link');
+    });
+
+    await step('coverage: deep link restores site, Repeaters layer and overlay', async () => {
+      const hash = await page.evaluate(() => location.hash);
+      const m = hash.match(/[?&]site=([^&]+)/);
+      assert(m, 'no site in hash: ' + hash);
+      const p2 = await newPage(true);
+      const vs2 = await stubJob(p2, '**/api/planner/viewshed*', [{ fulfill: (url) => json(200, viewshedBody(url)) }]);
+      await openPlanner(p2, '?mode=coverage&site=' + m[1] + '&layer=repeaters');
+      await p2.waitForSelector('img.leaflet-image-layer');
+      await p2.waitForTimeout(300);
+      assert(vs2.count === 1, 'deep link computes once automatically: ' + vs2.count);
+      assert(await p2.locator('path.mc-pl-cov-site').count() === 1, 'site marker');
+      assert(await p2.locator('[data-f="layer"][value="repeaters"]').isChecked(), 'Repeaters selected');
+      await p2.waitForSelector('.mc-pl-cov-links li');
+      await p2.close();
+    });
+
+    await step('coverage: switching to Chain removes the overlay', async () => {
+      await page.locator('.mc-pl-tab[data-mode="chain"]').click();
+      await page.waitForFunction(() => document.querySelectorAll('img.leaflet-image-layer').length === 0);
+      assert(await overlays() === 0, 'overlay still present');
     });
     await page.close();
   }

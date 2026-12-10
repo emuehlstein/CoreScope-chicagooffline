@@ -1,5 +1,5 @@
 /* scripts/static/build.sh: packages public/ for a static host. The output is
- * public/ byte for byte except index.html (cache buster) and deployment.js
+ * public/ byte for byte except the top-level pages (cache buster, site URL) and deployment.js
  * (where the API is), plus _headers; every input is validated because it
  * lands inside a JS string literal. */
 'use strict';
@@ -8,6 +8,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const vm = require('vm');
+const { brotliDecompressSync, gunzipSync } = require('zlib');
 const { spawnSync } = require('child_process');
 
 const ROOT = path.join(__dirname, '..', '..');
@@ -19,10 +20,10 @@ function test(name, fn) {
 }
 
 let n = 0;
-function run(env) {
+function run(env, script = SCRIPT) {
   const out = path.join(TMP, 'out' + (n++));
   const base = { PATH: process.env.PATH, HOME: process.env.HOME, OUT: out };
-  const r = spawnSync('bash', [SCRIPT], { cwd: ROOT, env: Object.assign(base, env), encoding: 'utf8' });
+  const r = spawnSync('bash', [script], { cwd: ROOT, env: Object.assign(base, env), encoding: 'utf8' });
   return { status: r.status, stderr: r.stderr, stdout: r.stdout, out };
 }
 function descriptor(out) {
@@ -70,6 +71,61 @@ test('is public/ byte for byte plus _headers, apart from the top-level pages and
     fs.readFileSync(path.join(ROOT, 'deploy', 'static', '_headers'), 'utf8'));
 });
 
+test('precompression preserves the packaged bytes and skips unhelpful copies', () => {
+  // Exercise the actual packager on a small tree so the unit suite stays fast.
+  const fixture = path.join(TMP, 'fixture');
+  for (const dir of ['scripts/static', 'deploy/static']) {
+    fs.cpSync(path.join(ROOT, dir), path.join(fixture, dir), { recursive: true });
+  }
+  const source = path.join(fixture, 'public');
+  fs.mkdirSync(path.join(source, 'vendor'), { recursive: true });
+  for (const file of ['index.html', 'deployment.js', 'og-image.png']) {
+    fs.copyFileSync(path.join(ROOT, 'public', file), path.join(source, file));
+  }
+  fs.writeFileSync(path.join(source, 'vendor', 'fixture.js'), 'var sample = 1;\n'.repeat(100));
+  fs.writeFileSync(path.join(source, 'tiny.txt'), 'x');
+  const script = path.join(fixture, 'scripts', 'static', 'build.sh');
+  const plain = run(OK, script);
+  const packed = run({ ...OK, PRECOMPRESS: 'true' }, script);
+  assert.strictEqual(plain.status, 0, plain.stderr);
+  assert.strictEqual(packed.status, 0, packed.stderr);
+  for (const [suffix, decode] of [['.br', brotliDecompressSync], ['.gz', gunzipSync]]) {
+    for (const file of ['index.html', 'deployment.js', 'vendor/fixture.js']) {
+      const original = fs.readFileSync(path.join(plain.out, file));
+      const canonical = path.join(packed.out, file);
+      assert.ok(fs.existsSync(canonical + suffix), 'missing packaged ' + file + suffix);
+      const encoded = fs.readFileSync(canonical + suffix);
+      assert.ok(encoded.length < original.length, file + suffix);
+      assert.deepStrictEqual(decode(encoded), original);
+      assert.deepStrictEqual(fs.readFileSync(canonical), original);
+    }
+    for (const file of ['tiny.txt', 'og-image.png']) {
+      assert.ok(!fs.existsSync(path.join(packed.out, file + suffix)), file + suffix);
+    }
+  }
+  // Reproducible: a second packaging gives the same copies, and gzip carries
+  // no mtime (header bytes 4-7), so an image rebuild doesn't change them.
+  const again = run({ ...OK, PRECOMPRESS: 'true' }, script);
+  assert.strictEqual(again.status, 0, again.stderr);
+  for (const file of ['index.html.br', 'index.html.gz', 'vendor/fixture.js.br', 'vendor/fixture.js.gz']) {
+    assert.deepStrictEqual(fs.readFileSync(path.join(again.out, file)), fs.readFileSync(path.join(packed.out, file)), file);
+  }
+  assert.strictEqual(fs.readFileSync(path.join(packed.out, 'index.html.gz')).readUInt32LE(4), 0, 'gzip mtime');
+});
+
+// The repo is GPLv3; the packaging tools it ships are too.
+test('scripts/static carries no AGPL-licensed file', () => {
+  const found = [];
+  (function walk(dir) {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (/AFFERO|AGPL-/.test(fs.readFileSync(p, 'utf8'))) found.push(path.relative(ROOT, p));
+    }
+  })(path.join(ROOT, 'scripts', 'static'));
+  assert.deepStrictEqual(found, []);
+});
+
 // Every top-level page, not just index.html, loads its own scripts with the
 // cache buster, so a page served fresh never runs a script cached from the
 // previous deploy. vendor/ files carry their version in the path instead.
@@ -87,13 +143,48 @@ test('every local script and stylesheet in a top-level page carries ?v=__BUST__'
   assert.deepStrictEqual(missing, []);
 });
 
-test('the build replaces the cache buster in every top-level page and changes nothing else', () => {
-  const r = run(OK);
+test('the build replaces the cache buster and site URL in every top-level page and changes nothing else', () => {
+  const r = run(Object.assign({}, OK, { CORESCOPE_URL: 'https://mesh.example.org/' }));
+  assert.strictEqual(r.status, 0, r.stderr);
   for (const page of PAGES) {
     const src = fs.readFileSync(path.join(ROOT, 'public', page), 'utf8');
-    assert.strictEqual(fs.readFileSync(path.join(r.out, page), 'utf8'), src.split('__BUST__').join('abc1234'), page);
+    const want = src.split('__BUST__').join('abc1234').split('__CORESCOPE_URL__').join('https://mesh.example.org');
+    assert.strictEqual(fs.readFileSync(path.join(r.out, page), 'utf8'), want, page);
   }
   assert.ok(fs.readFileSync(path.join(r.out, 'area-map.html'), 'utf8').includes('api-base.js?v=abc1234'));
+});
+
+const OG_FALLBACK = 'https://raw.githubusercontent.com/Kpa-clawbot/corescope/master/public';
+test('CORESCOPE_URL makes og:url, og:image and twitter:image absolute on it', () => {
+  const r = run(Object.assign({}, OK, { CORESCOPE_URL: 'https://example.org/corescope' }));
+  assert.strictEqual(r.status, 0, r.stderr);
+  const html = fs.readFileSync(path.join(r.out, 'index.html'), 'utf8');
+  assert.ok(html.includes('<meta property="og:url" content="https://example.org/corescope/">'), 'og:url');
+  assert.ok(html.includes('<meta property="og:image" content="https://example.org/corescope/og-image.png">'), 'og:image');
+  assert.ok(html.includes('<meta name="twitter:image" content="https://example.org/corescope/og-image.png">'), 'twitter:image');
+  assert.ok(!html.includes(OG_FALLBACK), 'no GitHub fallback');
+});
+
+test('every trailing slash of CORESCOPE_URL is dropped, as the server does', () => {
+  for (const [given, want] of [['https://example.org//', 'https://example.org'], ['https://example.org/corescope///', 'https://example.org/corescope']]) {
+    const r = run(Object.assign({}, OK, { CORESCOPE_URL: given }));
+    assert.strictEqual(r.status, 0, r.stderr);
+    const html = fs.readFileSync(path.join(r.out, 'index.html'), 'utf8');
+    assert.ok(html.includes('<meta property="og:image" content="' + want + '/og-image.png">'), given);
+  }
+});
+
+// A static host has no request to take an origin from: without CORESCOPE_URL
+// the build keeps what shipped before the placeholder, no og:url (#1890) and
+// the project's own image.
+test('without CORESCOPE_URL, og:url is left out and the image is the GitHub copy', () => {
+  const r = run(OK);
+  assert.strictEqual(r.status, 0, r.stderr);
+  const html = fs.readFileSync(path.join(r.out, 'index.html'), 'utf8');
+  assert.ok(!/property="og:url"/.test(html), 'og:url left in');
+  assert.ok(!html.includes('__CORESCOPE_URL__'), 'placeholder left in');
+  assert.ok(html.includes('<meta property="og:image" content="' + OG_FALLBACK + '/og-image.png">'), 'og:image');
+  assert.ok(html.includes('<meta name="twitter:image" content="' + OG_FALLBACK + '/og-image.png">'), 'twitter:image');
 });
 
 test('_headers makes every top-level page and deployment.js revalidate', () => {
@@ -184,6 +275,9 @@ const refusals = [
   ['an unknown channel', { CHANNEL: 'prod' }, /CHANNEL must be/],
   ['a commit with a quote', { COMMIT: "abc'1" }, /COMMIT must be/],
   ['a classic URL with a path', { CLASSIC_URL: 'https://analyzer.example/x' }, /CLASSIC_URL must be/],
+  ['a site URL with no scheme', { CORESCOPE_URL: 'mesh.example.org' }, /CORESCOPE_URL must be/],
+  ['a site URL with a quote', { CORESCOPE_URL: 'https://mesh.example.org/"><script>' }, /CORESCOPE_URL must be/],
+  ['a site URL with a sed metacharacter', { CORESCOPE_URL: 'https://mesh.example.org/a|b&c' }, /CORESCOPE_URL must be/],
 ];
 for (const [what, env, re] of refusals) {
   test('refuses ' + what, () => {

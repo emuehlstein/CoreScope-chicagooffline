@@ -26,11 +26,14 @@ type accountExport struct {
 	ObserverLogin    *exportObserverLogin    `json:"observerLogin"`
 	ObserverBindings []exportObserverBinding `json:"observerBindings"`
 	RepeaterClaims   []repeaterClaimRefJSON  `json:"repeaterClaims"`
-	Settings         *exportSettings         `json:"settings"`
-	Proposals        []exportProposal        `json:"proposals"`
-	Notifications    exportNotifications     `json:"notifications"`
-	Audit            []exportAuditEntry      `json:"audit"`
-	Mail             []exportMail            `json:"mail"`
+	// RepeaterClaimRequests are the user's requests to join a repeater's
+	// claimers, pending and declined.
+	RepeaterClaimRequests []claimRequestRefJSON `json:"repeaterClaimRequests"`
+	Settings              *exportSettings       `json:"settings"`
+	Proposals             []exportProposal      `json:"proposals"`
+	Notifications         exportNotifications   `json:"notifications"`
+	Audit                 []exportAuditEntry    `json:"audit"`
+	Mail                  []exportMail          `json:"mail"`
 }
 
 type exportProfile struct {
@@ -91,8 +94,27 @@ type exportProposal struct {
 }
 
 type exportNotifications struct {
-	Prefs   *exportNotifyPrefs `json:"prefs"`
-	Watches []exportWatch      `json:"watches"`
+	Prefs       *exportNotifyPrefs `json:"prefs"`
+	Watches     []exportWatch      `json:"watches"`
+	PushDevices []exportPushDevice `json:"pushDevices"`
+	Pushover    *exportPushover    `json:"pushover"` // null without a saved key
+}
+
+// exportPushover is the user's Pushover destination. Like the API, it
+// shows only the key's last 4 characters: the key lets any Pushover
+// application message the user, and they have it on pushover.net.
+type exportPushover struct {
+	KeyHint     string `json:"keyHint"`
+	Enabled     bool   `json:"enabled"`
+	ValidatedAt string `json:"validatedAt"`
+}
+
+// exportPushDevice is a push relay device link: the relay's analyzer
+// and installation IDs and when the link expires unless the app renews it.
+type exportPushDevice struct {
+	AnalyzerID     string `json:"analyzerId"`
+	InstallationID string `json:"installationId"`
+	ExpiresAt      string `json:"expiresAt"`
 }
 
 type exportNotifyPrefs struct {
@@ -137,7 +159,7 @@ func (a *authService) buildAccountExport(u *users.User, now time.Time) (*account
 		ObserverBindings: []exportObserverBinding{},
 		RepeaterClaims:   []repeaterClaimRefJSON{},
 		Proposals:        []exportProposal{},
-		Notifications:    exportNotifications{Watches: []exportWatch{}},
+		Notifications:    exportNotifications{Watches: []exportWatch{}, PushDevices: []exportPushDevice{}},
 		Audit:            []exportAuditEntry{},
 		Mail:             []exportMail{},
 	}
@@ -180,6 +202,11 @@ func (a *authService) buildAccountExport(u *users.User, now time.Time) (*account
 		return nil, fmt.Errorf("repeater claims: %w", err)
 	}
 	x.RepeaterClaims = claimRefsJSON(claims)
+	reqs, err := a.st.ClaimRequestsByUser(u.ID)
+	if err != nil {
+		return nil, fmt.Errorf("repeater claim requests: %w", err)
+	}
+	x.RepeaterClaimRequests = claimRequestRefsJSON(reqs)
 	rec, err := a.st.SettingsRecordFor(u.ID)
 	if err != nil {
 		return nil, fmt.Errorf("settings: %w", err)
@@ -212,6 +239,19 @@ func (a *authService) buildAccountExport(u *users.User, now time.Time) (*account
 	}
 	for _, w := range watches {
 		x.Notifications.Watches = append(x.Notifications.Watches, exportWatch{Pubkey: w.Pubkey, CreatedAt: rfc3339(w.CreatedAt)})
+	}
+	devices, err := a.st.PushBindingsFor(u.ID)
+	if err != nil {
+		return nil, fmt.Errorf("push devices: %w", err)
+	}
+	for _, d := range devices {
+		x.Notifications.PushDevices = append(x.Notifications.PushDevices,
+			exportPushDevice{AnalyzerID: d.AnalyzerID, InstallationID: d.InstallationID, ExpiresAt: rfc3339(d.ExpiresAt)})
+	}
+	if p, ok, err := a.st.PushoverFor(u.ID); err != nil {
+		return nil, fmt.Errorf("pushover: %w", err)
+	} else if ok {
+		x.Notifications.Pushover = &exportPushover{KeyHint: pushoverKeyHint(p.UserKey), Enabled: p.Enabled, ValidatedAt: rfc3339(p.ValidatedAt)}
 	}
 	entries, err := a.st.AuditAllFor(u.ID)
 	if err != nil {
